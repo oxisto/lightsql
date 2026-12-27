@@ -44,6 +44,13 @@ type Operator interface {
 func build(ctx context.Context, n plan.Node, ev env, args []types.Value) (Operator, error) {
 	switch n := n.(type) {
 	case *plan.Scan:
+		// A statement in a transaction of its own reads the table as it goes.
+		// In an explicit transaction the rows are taken now instead, because a
+		// later statement could change them while this one is still being
+		// read; see storage.Tx.SingleStatement.
+		if ev.tx.SingleStatement() {
+			return &tableScanOp{table: n.Table, cur: n.Table.Cursor(ev.tx)}, nil
+		}
 		return &scanOp{rows: n.Table.Rows(ev.tx)}, nil
 
 	case *plan.IndexScan:
@@ -289,7 +296,37 @@ func candidates(ctx context.Context, t *catalog.Table, lookup *plan.Lookup, ev e
 	return t.Scan(ev.tx), nil
 }
 
-// scanOp reads a table's rows.
+// tableScanOp reads a table's rows through a cursor, judging visibility as it
+// goes rather than collecting every visible row first.
+//
+// That is what lets a LIMIT above it stop the scan early in fact and not only
+// in name, and it means a filter that keeps few rows never holds the many it
+// rejects.
+type tableScanOp struct {
+	table *catalog.Table
+	cur   *storage.Cursor
+}
+
+func (o *tableScanOp) Next(ctx context.Context) (Row, bool, error) {
+	// Cancellation is checked per row rather than once per statement, so a long
+	// scan actually stops when its context is cancelled.
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	v, ok := o.cur.Next()
+	if !ok {
+		return nil, false, nil
+	}
+	// Read through Values, so a row stored before an ADD COLUMN is seen at the
+	// table's current width rather than short.
+	return o.table.Values(v), true, nil
+}
+
+func (o *tableScanOp) Close() error { return nil }
+
+// scanOp yields rows that were collected when the operator was built: a
+// table's, in a transaction that may yet change them, or the few an index
+// found, or a catalog view's.
 type scanOp struct {
 	rows [][]types.Value
 	i    int
@@ -1067,7 +1104,8 @@ func ExecInsert(ctx context.Context, tx *storage.Tx, ins *plan.Insert, args []ty
 	}
 
 	if ins.Source != nil {
-		if err := insertFrom(ctx, ins.Source, ev, args, store); err != nil {
+		updates := ins.OnConflict != nil && !ins.OnConflict.DoNothing
+		if err := insertFrom(ctx, ins.Source, ev, args, updates, store); err != nil {
 			return res, err
 		}
 	}
@@ -1103,28 +1141,44 @@ func ExecInsert(ctx context.Context, tx *storage.Tx, ins *plan.Insert, args []ty
 //
 // The rows are consumed as they are produced rather than collected first, so a
 // large SELECT does not have to be materialised. That is safe even when the
-// source reads the table being written, because a scan takes its rows when the
-// operator is built: the statement sees the table as it was, and cannot chase
-// the rows it is itself appending.
-func insertFrom(ctx context.Context, src plan.Node, ev env, args []types.Value, store func(Row) error) (err error) {
+// source reads the table being written: a scan does not visit rows linked in
+// after it started, so the statement cannot chase the rows it is itself
+// appending.
+//
+// Appending is the only thing a plain INSERT does to the table. ON CONFLICT DO
+// UPDATE also replaces rows, and one replaced before the source reached it
+// would be missed, so for that the source is read to the end first.
+func insertFrom(ctx context.Context, src plan.Node, ev env, args []types.Value, updates bool, store func(Row) error) (err error) {
 	op, err := build(ctx, src, ev, args)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, op.Close()) }()
 
+	var held []Row
 	for {
 		row, ok, err := op.Next(ctx)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return nil
+			break
+		}
+		if updates {
+			// A row is only valid until the next one is asked for.
+			held = append(held, slices.Clone(row))
+			continue
 		}
 		if err := store(row); err != nil {
 			return err
 		}
 	}
+	for _, row := range held {
+		if err := store(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExecAddColumn runs ALTER TABLE ... ADD COLUMN.

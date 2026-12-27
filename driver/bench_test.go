@@ -182,3 +182,43 @@ func BenchmarkEquiJoin(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkScan measures queries that read a table without an index to help:
+// one that wants only the first rows, and one that keeps few of them. Neither
+// should pay for a list of every visible row before producing its first.
+func BenchmarkScan(b *testing.B) {
+	db := benchDB(b,
+		[]string{`CREATE TABLE t (id INT, a INT, s TEXT)`},
+		map[string]func(int) string{
+			"t": func(i int) string { return fmt.Sprintf("(%d, %d, 'row %d')", i, i%100, i) },
+		})
+
+	for _, bb := range []struct {
+		name, sql string
+	}{
+		{name: "limit", sql: `SELECT s FROM t LIMIT 10`},
+		{name: "filter", sql: `SELECT count(*) FROM t WHERE a = 5`},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			stmt, err := db.Prepare(bb.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Close()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				rows, err := stmt.Query()
+				if err != nil {
+					b.Fatal(err)
+				}
+				for rows.Next() {
+				}
+				if err := rows.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

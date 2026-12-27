@@ -182,26 +182,25 @@ func (h *Heap) Vacuum(horizon TxID) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	kept := h.versions[:0]
-	removed := 0
+	// The survivors go into a new slice rather than being compacted in place.
+	// A Cursor reads the old one without holding the lock, on the promise that
+	// its elements are never written again; compacting would move versions
+	// about underneath it.
+	kept := make([]*Version, 0, len(h.versions))
 	for _, v := range h.versions {
-		if h.deadTo(v, horizon) {
-			removed++
-			continue
+		if !h.deadTo(v, horizon) {
+			kept = append(kept, v)
 		}
-		kept = append(kept, v)
 	}
-	// Clear the tail so the discarded versions can be collected.
-	for i := len(kept); i < len(h.versions); i++ {
-		h.versions[i] = nil
+	removed := len(h.versions) - len(kept)
+	if removed == 0 {
+		return 0
 	}
 	h.versions = kept
-	if removed > 0 {
-		// A discarded version must leave the indexes too, or a lookup would go
-		// on finding a version the heap no longer holds.
-		for _, ix := range h.indexes {
-			ix.rebuild(h.versions)
-		}
+	// A discarded version must leave the indexes too, or a lookup would go on
+	// finding a version the heap no longer holds.
+	for _, ix := range h.indexes {
+		ix.rebuild(h.versions)
 	}
 	return removed
 }

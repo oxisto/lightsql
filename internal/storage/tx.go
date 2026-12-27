@@ -59,6 +59,9 @@ type Tx struct {
 	// caller rolls back, rather than letting them build on a broken one.
 	failed bool
 	done   bool
+	// single marks a transaction that wraps exactly one statement; see
+	// SingleStatement.
+	single bool
 	// journal is where this transaction's changes go when it commits, or nil
 	// for an in-memory database. It is captured when the transaction begins;
 	// see TxManager.journalOf.
@@ -86,6 +89,27 @@ func (m *TxManager) BeginTx(iso Isolation, readOnly bool) *Tx {
 	tx.snap = m.Take()
 	return tx
 }
+
+// BeginStatementTx starts the transaction an autocommitted statement runs in.
+//
+// It is BeginTx at READ COMMITTED, except that the transaction knows it will
+// only ever run one statement; see SingleStatement for what that allows.
+func (m *TxManager) BeginStatementTx(readOnly bool) *Tx {
+	tx := m.BeginTx(ReadCommitted, readOnly)
+	tx.single = true
+	return tx
+}
+
+// SingleStatement reports whether the transaction wraps exactly one
+// statement, which is what autocommit is.
+//
+// It matters to a reader that produces its rows lazily. A transaction sees its
+// own writes, and nothing records which of its statements made them, so rows a
+// query has not yet produced could be changed by a later statement of the same
+// transaction before it gets to them -- where PostgreSQL would go on returning
+// them as they were when the query started. In a transaction with only one
+// statement there is no later statement, and reading lazily is safe.
+func (t *Tx) SingleStatement() bool { return t.single }
 
 // Started reports when the transaction began.
 func (t *Tx) Started() time.Time { return t.started }
