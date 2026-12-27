@@ -49,6 +49,9 @@ func describe(n Node) string {
 	case *Filter:
 		return "Filter"
 	case *Join:
+		if len(n.LeftKeys) > 0 {
+			return "HashJoin " + n.Type.String()
+		}
 		return "Join " + n.Type.String()
 	case *SetOp:
 		return "SetOp " + n.Op.String()

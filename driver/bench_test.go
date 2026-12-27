@@ -136,3 +136,49 @@ func BenchmarkInsertRow(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkEquiJoin measures joining two tables of benchRows on a key, for a
+// result of a few hundred rows. Trying every pair is benchRows squared
+// comparisons however few rows come back, which is what a hash join avoids.
+func BenchmarkEquiJoin(b *testing.B) {
+	db := benchDB(b,
+		[]string{
+			`CREATE TABLE p (id INT PRIMARY KEY, grp INT, s TEXT)`,
+			`CREATE TABLE c (id INT PRIMARY KEY, p_id INT, s TEXT)`,
+			`CREATE INDEX p_grp ON p (grp)`,
+		},
+		map[string]func(int) string{
+			"p": func(i int) string { return fmt.Sprintf("(%d, %d, 'parent %d')", i, i%100, i) },
+			"c": func(i int) string { return fmt.Sprintf("(%d, %d, 'child %d')", i, i, i) },
+		})
+
+	for _, bb := range []struct {
+		name, sql string
+	}{
+		// One group of parents, found through an index, joined to their
+		// children: the shape of an application's detail page.
+		{name: "filtered", sql: `SELECT count(*) FROM p JOIN c ON c.p_id = p.id WHERE p.grp = $1`},
+		// Every row of both tables.
+		{name: "whole", sql: `SELECT count(*) FROM p JOIN c ON c.p_id = p.id WHERE c.id >= $1`},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			stmt, err := db.Prepare(bb.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Close()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				var n int
+				if err := stmt.QueryRow(i % 100).Scan(&n); err != nil {
+					b.Fatal(err)
+				}
+				if n == 0 {
+					b.Fatal("the join returned nothing")
+				}
+			}
+		})
+	}
+}

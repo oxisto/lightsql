@@ -298,7 +298,7 @@ the two.
 | ✅ | WHERE | ✅ | ✅ |  |
 | ✅ | LIMIT / OFFSET | ✅ | ✅ | either order, LIMIT ALL accepted |
 | ✅ | Table aliases | ✅ | ✅ | an alias replaces the table name, as in PostgreSQL |
-| ✅ | Inner and outer joins | ✅ | ✅ | INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING; a comma in FROM is a cross join; nested loop, so no index is used yet |
+| ✅ | Inner and outer joins | ✅ | ✅ | INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING; a comma in FROM is a cross join. A join whose condition equates the two sides is a hash join, including one written with a comma and a WHERE; any other condition tries every pair. A condition on one table is applied below the join, where an index can answer it, except across the padded side of an outer join |
 | ✅ | JOIN ... USING | ✅ | ✅ | the pair is merged into one column, so it is unambiguous unqualified and appears once in SELECT * |
 | ✅ | GROUP BY / HAVING | ✅ | ✅ | groups on columns or expressions; NULLs form one group; HAVING may use an aggregate the select list does not |
 | 🟡 | Aggregate functions | ✅ | 🟡 | count, sum, avg, min and max, each with DISTINCT; count is 0 over no rows and the rest are NULL. Other aggregates are pending |

@@ -76,18 +76,189 @@ func optimizeExprs(exprs ...Expr) {
 	}
 }
 
-// optimize rewrites one node, after its inputs.
+// optimize rewrites one node.
+//
+// Predicates are moved down before the inputs are visited and access paths
+// are chosen on the way back up. The order matters: a condition pushed below a
+// join becomes a Filter over one of its inputs, and that Filter has to exist
+// by the time its input is asked whether an index can answer it.
 func optimize(n Node) Node {
+	n = pushDown(n)
+
 	nodes, exprs := inputs(n)
 	for _, in := range nodes {
 		*in = optimize(*in)
 	}
 	optimizeExprs(exprs...)
 
-	if f, ok := n.(*Filter); ok {
-		useIndex(f)
+	switch n := n.(type) {
+	case *Filter:
+		useIndex(n)
+	case *Join:
+		useHash(n)
 	}
 	return n
+}
+
+// pushDown moves each condition to the lowest place it can be evaluated.
+//
+// A condition that reads one table of a join does not need the join to have
+// happened: applied first, it shrinks what the join has to consider, and it
+// lands directly over the table, where an index can answer it. A condition in
+// WHERE that relates the two sides of an inner join is the join's own
+// condition written elsewhere -- which is what `FROM a, b WHERE a.x = b.y` is
+// -- and moving it into the join is what lets that be a hash join rather than
+// every pair of rows followed by a filter.
+//
+// Outer joins restrict this. A row that fails a condition is dropped when the
+// condition is a filter, and kept with NULLs when it is the ON clause of the
+// side being preserved, so a condition may only move where both readings
+// agree: see joinRules.
+func pushDown(n Node) Node {
+	switch n := n.(type) {
+	case *Filter:
+		j, ok := n.Input.(*Join)
+		if !ok {
+			return n
+		}
+		rules := whereRules[j.Type]
+		leftWidth := len(j.Left.Result())
+
+		var keep, left, right, on []Expr
+		for _, c := range conjuncts(n.Pred) {
+			switch s := sideOf(c, leftWidth); {
+			case s == leftSide && rules.left:
+				left = append(left, c)
+			case s == rightSide && rules.right:
+				right = append(right, shift(c, leftWidth))
+			case s == bothSides && rules.merge && movable(c):
+				on = append(on, c)
+			default:
+				keep = append(keep, c)
+			}
+		}
+		j.Left = filtered(j.Left, left)
+		j.Right = filtered(j.Right, right)
+		if len(on) > 0 {
+			j.Pred = conjoin(append(conjuncts(j.Pred), on...))
+			// A cross join with a condition is an inner join, and saying so
+			// keeps the plan honest about what it does.
+			j.Type = ast.InnerJoin
+		}
+		// The join is given its turn here as well as when the inputs are
+		// visited, because with nothing kept there is no Filter left above it
+		// and it is the join itself that is returned.
+		return filtered(pushDown(j), keep)
+
+	case *Join:
+		rules := onRules[n.Type]
+		leftWidth := len(n.Left.Result())
+
+		var keep, left, right []Expr
+		for _, c := range conjuncts(n.Pred) {
+			switch s := sideOf(c, leftWidth); {
+			case s == leftSide && rules.left:
+				left = append(left, c)
+			case s == rightSide && rules.right:
+				right = append(right, shift(c, leftWidth))
+			default:
+				keep = append(keep, c)
+			}
+		}
+		if len(left) == 0 && len(right) == 0 {
+			return n
+		}
+		n.Left = filtered(n.Left, left)
+		n.Right = filtered(n.Right, right)
+		n.Pred = conjoin(keep)
+		if n.Pred == nil && n.Type == ast.InnerJoin {
+			// Nothing relates the two sides any more, so every pair joins.
+			n.Type = ast.CrossJoin
+		}
+		return n
+	}
+	return n
+}
+
+// joinRules says where a condition may move for one kind of join.
+type joinRules struct {
+	// left and right allow a condition reading only that side to become a
+	// filter on that input.
+	left, right bool
+	// merge allows a WHERE condition reading both sides to become part of the
+	// join's own condition.
+	merge bool
+}
+
+// whereRules are for a condition in a WHERE above the join. It discards every
+// row it rejects, so it may move below the join on a side whose rows the join
+// would not have invented: the side an outer join pads with NULLs is the one
+// it must stay above, since a padded row can pass or fail it in a way no
+// input row does.
+var whereRules = map[ast.JoinType]joinRules{
+	ast.InnerJoin: {left: true, right: true, merge: true},
+	ast.CrossJoin: {left: true, right: true, merge: true},
+	ast.LeftJoin:  {left: true},
+	ast.RightJoin: {right: true},
+	ast.FullJoin:  {},
+}
+
+// onRules are for a condition in the join's own ON clause. On the preserved
+// side of an outer join it does not remove a row, it only stops the row
+// finding a partner, so it cannot become a filter there. On the other side
+// the two are the same thing: a row that can never match is as good as
+// absent.
+var onRules = map[ast.JoinType]joinRules{
+	ast.InnerJoin: {left: true, right: true},
+	ast.LeftJoin:  {right: true},
+	ast.RightJoin: {left: true},
+	ast.FullJoin:  {},
+}
+
+// movable reports whether a condition can be relocated at all, which rules
+// out one holding a subquery; see mapColumns.
+func movable(e Expr) bool {
+	_, ok := mapColumns(e, func(c *Column) Expr { return c })
+	return ok
+}
+
+// filtered wraps a node in a Filter for the given conditions, or returns it
+// unchanged when there are none.
+func filtered(n Node, preds []Expr) Node {
+	if len(preds) == 0 {
+		return n
+	}
+	return &Filter{Input: n, Pred: conjoin(preds)}
+}
+
+// useHash finds the equalities in a join's condition that relate one side to
+// the other, and records them as the keys of a hash join.
+//
+// Each key pair is an expression over the left row and one over the right
+// that the condition requires to be equal. With at least one, the executor
+// can hash one side and look the other up, which makes the join linear in its
+// inputs where trying every pair is their product.
+//
+// The condition itself is left whole. The keys are evaluated and hashed, and
+// two different keys can share a hash; the condition is what decides whether
+// a proposed pair really joins, exactly as it did before.
+func useHash(j *Join) {
+	leftWidth := len(j.Left.Result())
+	for _, c := range conjuncts(j.Pred) {
+		eq, ok := c.(*Binary)
+		if !ok || eq.Op != ast.OpEq {
+			continue
+		}
+		l, r := eq.L, eq.R
+		if sideOf(l, leftWidth) == rightSide {
+			l, r = r, l
+		}
+		if sideOf(l, leftWidth) != leftSide || sideOf(r, leftWidth) != rightSide {
+			continue
+		}
+		j.LeftKeys = append(j.LeftKeys, l)
+		j.RightKeys = append(j.RightKeys, shift(r, leftWidth))
+	}
 }
 
 // useIndex turns a filtered table scan into an index scan when the predicate
@@ -157,35 +328,27 @@ func chooseLookup(t *catalog.Table, pred Expr) *Lookup {
 // because a row satisfying one side says nothing about the other.
 func pinnedColumns(pred Expr) map[int]Expr {
 	pinned := make(map[int]Expr)
-	var visit func(e Expr)
-	visit = func(e Expr) {
+	for _, e := range conjuncts(pred) {
 		b, ok := e.(*Binary)
-		if !ok {
-			return
+		if !ok || b.Op != ast.OpEq {
+			continue
 		}
-		switch b.Op {
-		case ast.OpAnd:
-			visit(b.L)
-			visit(b.R)
-		case ast.OpEq:
-			// The column must be bare. `a::text = '1'` compares what the cast
-			// produces, and the index files what the column holds.
-			col, key := b.L, b.R
-			if _, ok := col.(*Column); !ok {
-				col, key = b.R, b.L
-			}
-			c, ok := col.(*Column)
-			if !ok || !fixedForScan(key) {
-				return
-			}
-			// The first equality on a column wins. A second one is still
-			// checked, by the Filter that stays above the scan.
-			if pinned[c.Ordinal] == nil {
-				pinned[c.Ordinal] = key
-			}
+		// The column must be bare. `a::text = '1'` compares what the cast
+		// produces, and the index files what the column holds.
+		col, key := b.L, b.R
+		if _, ok := col.(*Column); !ok {
+			col, key = b.R, b.L
+		}
+		c, ok := col.(*Column)
+		if !ok || !fixedForScan(key) {
+			continue
+		}
+		// The first equality on a column wins. A second one is still checked,
+		// by the Filter that stays above the scan.
+		if pinned[c.Ordinal] == nil {
+			pinned[c.Ordinal] = key
 		}
 	}
-	visit(pred)
 	return pinned
 }
 

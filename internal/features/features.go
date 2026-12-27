@@ -257,7 +257,11 @@ var Groups = []Group{
 				Setup: probeTable,
 				SQL:   "SELECT x.a FROM t x WHERE x.b > 1"},
 			{Name: "Inner and outer joins", Parse: Yes, Exec: Yes,
-				Note:  "INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING; a comma in FROM is a cross join; nested loop, so no index is used yet",
+				Note: "INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING; a comma in FROM is a cross join. " +
+					"A join whose condition equates the two sides is a hash join, including one written " +
+					"with a comma and a WHERE; any other condition tries every pair. A condition on one " +
+					"table is applied below the join, where an index can answer it, except across the " +
+					"padded side of an outer join",
 				Setup: probeJoin,
 				SQL:   "SELECT t.a FROM t LEFT OUTER JOIN u ON t.id = u.id"},
 			{Name: "JOIN ... USING", Parse: Yes, Exec: Yes,
