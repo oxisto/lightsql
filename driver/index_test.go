@@ -61,7 +61,7 @@ func TestUniqueIndex(t *testing.T) {
 	}
 
 	// An UPDATE that creates a duplicate is caught too, since uniqueness is
-	// verified over the whole table at the end of the statement.
+	// verified for every row a statement wrote, when it ends.
 	mustExecAll(t, db, `INSERT INTO t VALUES (2, 2)`)
 	if err := queryErr(db, `UPDATE t SET a = 1 WHERE a = 2`); err == nil {
 		t.Error("expected the update to be rejected")

@@ -185,3 +185,80 @@ func (h *Heap) Lookup(snap *Snapshot, self TxID, cols []int, key []types.Value) 
 	}
 	return out, true
 }
+
+// Sees reports whether a version is visible to a transaction.
+//
+// It is Version.Visible under the heap's lock, for a caller that holds a
+// version it got earlier and needs to know whether it still stands: another
+// transaction may be stamping the version deleted at that very moment.
+func (h *Heap) Sees(snap *Snapshot, self TxID, v *Version) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return v.Visible(snap, self)
+}
+
+// Unseen describes the versions carrying a key that a transaction cannot see
+// and that may nonetheless be, or become, somebody's row.
+type Unseen struct {
+	// Committed are versions written by a transaction that committed after
+	// this one's snapshot was taken, and not since deleted. They exist; this
+	// transaction is merely too old to see them.
+	Committed []*Version
+	// Pending are versions written by another transaction that has not
+	// finished. They will exist if it commits and never did if it rolls back.
+	Pending []*Version
+}
+
+// LookupUnseen returns the versions carrying a key that a transaction cannot
+// see but must still reckon with, using the index over exactly cols.
+//
+// This is the question a uniqueness check has to ask and a query must not. A
+// snapshot hides a row inserted by a concurrent transaction, which is the
+// point of a snapshot -- but two transactions that each insert the same key
+// and each look only at what they can see would both pass, and the table
+// would end up with the key twice. PostgreSQL closes that gap by checking
+// uniqueness against every version there is, whatever the snapshot says, and
+// this is the same check.
+//
+// A version whose creator rolled back is not reported, and neither is one
+// whose deletion has committed: neither can ever be anyone's row again.
+// ok is false when there is no index over cols.
+func (h *Heap) LookupUnseen(snap *Snapshot, self TxID, cols []int, key []types.Value) (unseen Unseen, ok bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	ix := h.find(cols)
+	if ix == nil {
+		return Unseen{}, false
+	}
+
+	var hash maphash.Hash
+	hash.SetSeed(ix.seed)
+	for _, val := range key {
+		if val.IsNull() {
+			return Unseen{}, true
+		}
+		val.Hash(&hash)
+	}
+	for _, v := range ix.buckets[hash.Sum64()] {
+		if !ix.matches(v, key) || v.Visible(snap, self) {
+			continue
+		}
+		if v.XMax == self {
+			// Invisible only because this transaction deleted it, which is
+			// what an update does to the version it replaces. It has to be
+			// passed over, or a row could never keep its own key.
+			continue
+		}
+		if v.XMax != InvalidTxID && h.statusOf(v.XMax) == Committed {
+			continue
+		}
+		switch h.statusOf(v.XMin) {
+		case Committed:
+			unseen.Committed = append(unseen.Committed, v)
+		case InProgress:
+			unseen.Pending = append(unseen.Pending, v)
+		}
+	}
+	return unseen, true
+}

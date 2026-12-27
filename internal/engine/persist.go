@@ -334,7 +334,7 @@ func (p *Prepared) execDDL(t *storage.Tx) (handled bool, err error) {
 		err = exec.ExecSetNotNull(cat, t, s)
 
 	case *plan.CreateIndex:
-		err = exec.ExecCreateIndex(cat, s)
+		err = exec.ExecCreateIndex(cat, t, s)
 
 	case *plan.DropIndex:
 		err = exec.ExecDropIndex(cat, s)

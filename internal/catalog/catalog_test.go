@@ -29,7 +29,7 @@ func fixture(t *testing.T, values ...int64) (*Table, *storage.TxManager) {
 
 	tx := mgr.BeginTx(storage.ReadCommitted, false)
 	for _, v := range values {
-		if err := tbl.Insert(tx, []types.Value{types.Int(v), types.Int(v * 10)}); err != nil {
+		if _, err := tbl.Insert(tx, []types.Value{types.Int(v), types.Int(v * 10)}); err != nil {
 			t.Fatalf("Insert: %v", err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestReaderKeepsItsSnapshot(t *testing.T) {
 
 	writer := mgr.BeginTx(storage.ReadCommitted, false)
 	for _, v := range tbl.Scan(writer) {
-		if err := tbl.Update(writer, v, []types.Value{types.Int(99), v.Vals[1]}); err != nil {
+		if _, err := tbl.Update(writer, v, []types.Value{types.Int(99), v.Vals[1]}); err != nil {
 			t.Fatalf("Update: %v", err)
 		}
 	}
@@ -98,13 +98,13 @@ func TestRollbackDiscardsEverything(t *testing.T) {
 
 	tx := mgr.BeginTx(storage.ReadCommitted, false)
 	rows := tbl.Scan(tx)
-	if err := tbl.Update(tx, rows[0], []types.Value{types.Int(99), types.Int(0)}); err != nil {
+	if _, err := tbl.Update(tx, rows[0], []types.Value{types.Int(99), types.Int(0)}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if err := tbl.Delete(tx, rows[1]); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if err := tbl.Insert(tx, []types.Value{types.Int(4), types.Int(40)}); err != nil {
+	if _, err := tbl.Insert(tx, []types.Value{types.Int(4), types.Int(40)}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 	// The transaction sees its own work.
@@ -132,7 +132,7 @@ func TestUpdateRewritesTheRow(t *testing.T) {
 
 	tx := mgr.BeginTx(storage.ReadCommitted, false)
 	rows := tbl.Scan(tx)
-	if err := tbl.Update(tx, rows[1], []types.Value{types.Int(20), types.Int(200)}); err != nil {
+	if _, err := tbl.Update(tx, rows[1], []types.Value{types.Int(20), types.Int(200)}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -151,7 +151,7 @@ func TestNotNullIsEnforcedOnUpdate(t *testing.T) {
 
 	tx := mgr.BeginTx(storage.ReadCommitted, false)
 	v := tbl.Scan(tx)[0]
-	if err := tbl.Update(tx, v, []types.Value{types.Int(1), types.Null()}); err == nil {
+	if _, err := tbl.Update(tx, v, []types.Value{types.Int(1), types.Null()}); err == nil {
 		t.Fatal("an update to NULL on a NOT NULL column was accepted")
 	}
 	// The row is untouched, because the check runs before anything is written.
@@ -180,7 +180,7 @@ func TestConcurrentTransactionsSeeConsistentViews(t *testing.T) {
 	go func() {
 		for i := range 10 {
 			tx := mgr.BeginTx(storage.ReadCommitted, false)
-			_ = tbl.Insert(tx, []types.Value{types.Int(int64(100 + i)), types.Int(0)})
+			_, _ = tbl.Insert(tx, []types.Value{types.Int(int64(100 + i)), types.Int(0)})
 			_ = tx.Commit()
 		}
 	}()

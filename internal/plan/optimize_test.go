@@ -23,8 +23,10 @@ type planner struct {
 
 func newPlanner(t *testing.T, schema ...string) *planner {
 	t.Helper()
-	cat := catalog.New(storage.NewTxManager())
+	mgr := storage.NewTxManager()
+	cat := catalog.New(mgr)
 	p := &planner{t: t, cat: cat, bnd: binder.New(cat)}
+	tx := mgr.BeginTx(storage.ReadCommitted, false)
 	for _, ddl := range schema {
 		switch s := p.bind(ddl).(type) {
 		case *plan.CreateTable:
@@ -32,7 +34,7 @@ func newPlanner(t *testing.T, schema ...string) *planner {
 				t.Fatalf("%s: %v", ddl, err)
 			}
 		case *plan.CreateIndex:
-			if err := exec.ExecCreateIndex(cat, s); err != nil {
+			if err := exec.ExecCreateIndex(cat, tx, s); err != nil {
 				t.Fatalf("%s: %v", ddl, err)
 			}
 		default:
@@ -72,7 +74,7 @@ var schema = []string{
 	`CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c TEXT, n NUMERIC, at TIMESTAMP)`,
 	`CREATE INDEX t_a ON t (a)`,
 	`CREATE INDEX t_ab ON t (a, b)`,
-	`CREATE UNIQUE INDEX t_c_live ON t (c) WHERE b > 0`,
+	`CREATE INDEX t_c_live ON t (c) WHERE b > 0`,
 	`CREATE INDEX t_n ON t (n)`,
 	`CREATE TABLE u (id INT PRIMARY KEY, t_id INT, x INT, UNIQUE (t_id, x))`,
 }

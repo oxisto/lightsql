@@ -79,14 +79,14 @@ func (h *conflictHandler) find(ev env, t *catalog.Table, row Row) *storage.Versi
 		if anyNullAt(row, cols) {
 			continue
 		}
-		for _, v := range t.Scan(ev.tx) {
-			vals := t.Values(v)
-			if anyNullAt(vals, cols) {
-				continue
-			}
-			if sameAt(vals, row, cols) {
-				return v
-			}
+		key := make([]types.Value, len(cols))
+		for i, ord := range cols {
+			key[i] = row[ord]
+		}
+		// Every arbiter is a constraint or a unique index, so this is a
+		// lookup rather than a read of the table per proposed row.
+		if found := t.Matching(ev.tx, cols, key); len(found) > 0 {
+			return found[0]
 		}
 	}
 	return nil
@@ -103,6 +103,7 @@ func (h *conflictHandler) resolve(
 	checks []compiledCheck,
 	ret *returningEval,
 	res *Result,
+	wrote written,
 ) error {
 	if h.doNothing {
 		// Not an error and not a row: PostgreSQL reports zero rows affected,
@@ -137,9 +138,11 @@ func (h *conflictHandler) resolve(
 	if err := runChecks(ctx, checks, args, next, t.Name); err != nil {
 		return err
 	}
-	if err := t.Update(ev.tx, existing, next); err != nil {
+	v, err := t.Update(ev.tx, existing, next)
+	if err != nil {
 		return err
 	}
+	wrote.add(t, v)
 	res.Affected++
 
 	// RETURNING reports the row as it now stands, which for DO UPDATE is the
@@ -161,16 +164,4 @@ func anyNullAt(row []types.Value, cols []int) bool {
 		}
 	}
 	return false
-}
-
-// sameAt compares two rows on the given columns using the grouping form of
-// equality, which is what a uniqueness check uses. Only non-NULL keys reach
-// here.
-func sameAt(a, b []types.Value, cols []int) bool {
-	for _, ord := range cols {
-		if !types.Equal(a[ord], b[ord]) {
-			return false
-		}
-	}
-	return true
 }

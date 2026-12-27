@@ -106,3 +106,33 @@ func BenchmarkUpdateByKey(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkInsertRow measures adding one row to a table that already holds
+// benchRows, with a primary key to verify and a foreign key to follow. Both
+// checks are per statement, so this is what they cost a single-row write.
+func BenchmarkInsertRow(b *testing.B) {
+	db := benchDB(b,
+		[]string{
+			`CREATE TABLE p (id INT PRIMARY KEY, s TEXT)`,
+			`CREATE TABLE c (id INT PRIMARY KEY, p_id INT REFERENCES p (id), s TEXT)`,
+		},
+		map[string]func(int) string{
+			"p": func(i int) string { return fmt.Sprintf("(%d, 'parent %d')", i, i) },
+		})
+	if _, err := db.Exec(`INSERT INTO c SELECT id, id, s FROM p`); err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := db.Prepare(`INSERT INTO c VALUES ($1, $2, 'new')`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if _, err := stmt.Exec(benchRows+i, i%benchRows); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

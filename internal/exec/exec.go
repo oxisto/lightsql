@@ -657,7 +657,7 @@ func ExecUpdate(ctx context.Context, tx *storage.Tx, up *plan.Update, args []typ
 	}
 
 	var res Result
-	wrote := touched{}
+	wrote := written{}
 	versions, err := candidates(ctx, up.Table, up.Lookup, ev, args)
 	if err != nil {
 		return Result{}, err
@@ -698,9 +698,11 @@ func ExecUpdate(ctx context.Context, tx *storage.Tx, up *plan.Update, args []typ
 		if err := applyRefActions(ev, up.Table, cur, next, onUpdate, wrote, cascaded{}); err != nil {
 			return Result{}, err
 		}
-		if err := up.Table.Update(ev.tx, v, next); err != nil {
+		nv, err := up.Table.Update(ev.tx, v, next)
+		if err != nil {
 			return Result{}, err
 		}
+		wrote.add(up.Table, nv)
 
 		res.Affected++
 		if ret != nil {
@@ -715,12 +717,6 @@ func ExecUpdate(ctx context.Context, tx *storage.Tx, up *plan.Update, args []typ
 
 	// Uniqueness is checked once the statement has finished writing, so a row
 	// keeping its own value does not conflict with itself.
-	if err := up.Table.CheckConstraints(ev.tx); err != nil {
-		return Result{}, err
-	}
-	if err := up.Table.CheckForeignKeys(ev.tx); err != nil {
-		return Result{}, err
-	}
 	if err := wrote.check(ev, up.Table); err != nil {
 		return Result{}, err
 	}
@@ -740,7 +736,7 @@ func ExecDelete(ctx context.Context, tx *storage.Tx, del *plan.Delete, args []ty
 	}
 
 	var res Result
-	wrote := touched{}
+	wrote := written{}
 	versions, err := candidates(ctx, del.Table, del.Lookup, ev, args)
 	if err != nil {
 		return Result{}, err
@@ -782,26 +778,30 @@ func ExecDelete(ctx context.Context, tx *storage.Tx, del *plan.Delete, args []ty
 	return res, nil
 }
 
-// touched collects the tables a statement wrote to through referential actions.
+// written collects the row versions a statement created, per table.
 //
-// Their constraints cannot be checked as each row is written, for the same
-// reason the directly targeted table's cannot: a set of changes is only
-// consistent once all of it has been applied.
-type touched map[*catalog.Table]struct{}
+// Constraints cannot be checked as each row is written: a set of changes is
+// only consistent once all of it has been applied. So every version is noted
+// here -- the statement's own and those its referential actions wrote in other
+// tables -- and each table is asked to verify its share once the statement has
+// finished. Knowing exactly which rows were written is what lets that check
+// cost a lookup per row rather than a pass over the table.
+type written map[*catalog.Table][]*storage.Version
 
-func (t touched) add(tbl *catalog.Table) { t[tbl] = struct{}{} }
+func (w written) add(t *catalog.Table, v *storage.Version) { w[t] = append(w[t], v) }
 
-// check revalidates every table a cascade wrote to, skipping the statement's
-// own target, which the caller checks separately.
-func (t touched) check(ev env, except *catalog.Table) error {
-	for tbl := range t {
-		if tbl == except {
+// check verifies every table the statement wrote to, its target first so that
+// when two tables are in violation the error names the one the statement was
+// about.
+func (w written) check(ev env, target *catalog.Table) error {
+	if err := target.CheckWritten(ev.tx, w[target]); err != nil {
+		return err
+	}
+	for t, versions := range w {
+		if t == target {
 			continue
 		}
-		if err := tbl.CheckConstraints(ev.tx); err != nil {
-			return err
-		}
-		if err := tbl.CheckForeignKeys(ev.tx); err != nil {
+		if err := t.CheckWritten(ev.tx, versions); err != nil {
 			return err
 		}
 	}
@@ -829,7 +829,7 @@ const (
 type cascaded map[*storage.Version]bool
 
 func applyRefActions(ev env, parent *catalog.Table, old, next []types.Value,
-	event refEvent, wrote touched, seen cascaded) error {
+	event refEvent, wrote written, seen cascaded) error {
 
 	if !parent.IsReferenced() {
 		return nil
@@ -854,11 +854,6 @@ func applyRefActions(ev env, parent *catalog.Table, old, next []types.Value,
 			if err := applyRefAction(ev, group.Ref.Child, fk, child, next, action, wrote, seen); err != nil {
 				return err
 			}
-			// A cascade writes to the child, so the child's own constraints
-			// have to be revalidated once the statement finishes. Without this
-			// SET DEFAULT can leave a row that both violates a CHECK and points
-			// at no parent — the foreign-key machinery breaking a foreign key.
-			wrote.add(group.Ref.Child)
 		}
 	}
 	return nil
@@ -875,7 +870,7 @@ func matchesParentKey(old, next []types.Value, cols []int) bool {
 
 func applyRefAction(ev env, childTable *catalog.Table, fk *catalog.ForeignKey,
 	child *storage.Version, next []types.Value, action catalog.RefAction,
-	wrote touched, seen cascaded) error {
+	wrote written, seen cascaded) error {
 
 	switch action {
 	case catalog.Cascade:
@@ -897,9 +892,11 @@ func applyRefAction(ev env, childTable *catalog.Table, fk *catalog.ForeignKey,
 		for i, ord := range fk.Columns {
 			updated[ord] = next[fk.ParentCols[i]]
 		}
-		if err := childTable.Update(ev.tx, child, updated); err != nil {
+		nv, err := childTable.Update(ev.tx, child, updated)
+		if err != nil {
 			return err
 		}
+		wrote.add(childTable, nv)
 		// The child's own key may have been what moved, so anything referencing
 		// the child follows in turn.
 		return applyRefActions(ev, childTable, cur, updated, onUpdate, wrote, seen)
@@ -915,7 +912,16 @@ func applyRefAction(ev env, childTable *catalog.Table, fk *catalog.ForeignKey,
 			}
 			updated[ord] = v
 		}
-		return childTable.Update(ev.tx, child, updated)
+		// The action writes to the child, so the child's own constraints have
+		// to be verified once the statement finishes. Without that SET DEFAULT
+		// can leave a row pointing at no parent -- the foreign-key machinery
+		// breaking a foreign key.
+		nv, err := childTable.Update(ev.tx, child, updated)
+		if err != nil {
+			return err
+		}
+		wrote.add(childTable, nv)
+		return nil
 
 	default: // NoAction, Restrict
 		return pgerr.Newf(pgerr.ForeignKeyViolation,
@@ -985,6 +991,7 @@ func ExecInsert(ctx context.Context, tx *storage.Tx, ins *plan.Insert, args []ty
 	}
 
 	var res Result
+	wrote := written{}
 
 	// store completes and writes one row from the values for the target
 	// columns. Both spellings of INSERT go through it, so a serial, a default,
@@ -1018,20 +1025,22 @@ func ExecInsert(ctx context.Context, tx *storage.Tx, ins *plan.Insert, args []ty
 
 		// ON CONFLICT is resolved before the row is written, not after a
 		// violation is raised: the constraint check runs at the end of the
-		// statement over the whole table, by which point it is too late to know
-		// which row collided or to do anything but fail.
+		// statement, by which point the row is written and there is nothing
+		// left to do about a collision but fail.
 		if conflict != nil {
 			if existing := conflict.find(ev, ins.Table, row); existing != nil {
-				return conflict.resolve(ctx, ev, ins.Table, existing, row, args, checks, ret, &res)
+				return conflict.resolve(ctx, ev, ins.Table, existing, row, args, checks, ret, &res, wrote)
 			}
 		}
 
 		if err := runChecks(ctx, checks, args, row, ins.Table.Name); err != nil {
 			return err
 		}
-		if err := ins.Table.Insert(ev.tx, row); err != nil {
+		v, err := ins.Table.Insert(ev.tx, row)
+		if err != nil {
 			return err
 		}
+		wrote.add(ins.Table, v)
 		res.Affected++
 
 		// RETURNING is evaluated after the row is complete, so a generated
@@ -1073,10 +1082,7 @@ func ExecInsert(ctx context.Context, tx *storage.Tx, ins *plan.Insert, args []ty
 
 	// Checked once the statement has written every row, so a multi-row INSERT
 	// is validated against its own rows as well as the existing ones.
-	if err := ins.Table.CheckConstraints(ev.tx); err != nil {
-		return res, err
-	}
-	if err := ins.Table.CheckForeignKeys(ev.tx); err != nil {
+	if err := wrote.check(ev, ins.Table); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -1135,8 +1141,12 @@ func ExecRenameColumn(cat *catalog.Catalog, rc *plan.RenameColumn) error {
 }
 
 // ExecCreateIndex runs a CREATE INDEX.
-func ExecCreateIndex(cat *catalog.Catalog, ci *plan.CreateIndex) error {
-	_, err := cat.CreateIndex(ci.Table.Schema, ci.Table.Name, ci.Index, ci.IfNotExists)
+//
+// It takes the transaction because a unique index is checked against the rows
+// already stored, and which rows those are is a question only a snapshot can
+// answer.
+func ExecCreateIndex(cat *catalog.Catalog, tx *storage.Tx, ci *plan.CreateIndex) error {
+	_, err := cat.CreateIndex(tx, ci.Table.Schema, ci.Table.Name, ci.Index, ci.IfNotExists)
 	return err
 }
 
