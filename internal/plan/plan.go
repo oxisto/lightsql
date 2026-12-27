@@ -330,11 +330,22 @@ type OuterRef struct {
 //
 // Pred is nil for a CROSS JOIN. For an outer join the side that may go
 // unmatched is padded with NULLs rather than dropped.
+//
+// LeftKeys and RightKeys are set by the optimizer when Pred requires
+// expressions over the two sides to be equal, pair by pair. The executor then
+// hashes the right side on its keys and looks each left row up, instead of
+// trying every pair. Pred still holds the whole condition and is still
+// evaluated for each pair the hash proposes, so the keys only decide which
+// pairs are tried, never which are joined.
 type Join struct {
 	Left, Right Node
 	Type        ast.JoinType
 	Pred        Expr
-	Cols        []ResultColumn
+	// LeftKeys are evaluated over a left row. RightKeys are evaluated over a
+	// right row on its own, so their ordinals count from the right side's
+	// first column, not from the joined row's.
+	LeftKeys, RightKeys []Expr
+	Cols                []ResultColumn
 }
 
 // AggCall is one aggregate in an Aggregate node.

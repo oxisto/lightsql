@@ -99,6 +99,17 @@ func build(ctx context.Context, n plan.Node, ev env, args []types.Value) (Operat
 				return nil, err
 			}
 		}
+		for i := range n.LeftKeys {
+			l, err := compile(n.LeftKeys[i], ev)
+			if err != nil {
+				return nil, err
+			}
+			r, err := compile(n.RightKeys[i], ev)
+			if err != nil {
+				return nil, err
+			}
+			op.leftKeys, op.rightKeys = append(op.leftKeys, l), append(op.rightKeys, r)
+		}
 		return op, nil
 
 	case *plan.Aggregate:
@@ -1171,17 +1182,29 @@ func ExecCreateTable(cat *catalog.Catalog, ct *plan.CreateTable) error {
 	return err
 }
 
-// joinOp joins two inputs with a nested loop.
+// joinOp joins two inputs.
 //
-// The left side streams; the right side is read once into memory and rescanned
-// for each left row. An operator cannot be rewound, so the right side has to be
-// materialised somewhere, and doing it here keeps the cost to one copy of the
-// smaller relation rather than one per level of the plan. At the scale lightsql
-// targets that is the right trade; a hash build over the right side is the next
-// step if a join ever shows up in a profile.
+// The left side streams; the right side is read once into memory. An operator
+// cannot be rewound, so the right side has to be materialised somewhere, and
+// doing it here keeps the cost to one copy of one relation rather than one per
+// level of the plan.
 //
-// All five flavours share this one loop. An outer join differs only in whether
-// an unmatched row is emitted padded with NULLs, which is two booleans decided
+// When the optimizer found equalities relating the two sides, the right rows
+// are also filed in a hash table by their key, and each left row is tried
+// only against the right rows filed under its own. Otherwise -- a cross join,
+// or a condition that is not an equality -- every left row is tried against
+// every right row. The two are one loop over a different list of candidates,
+// and everything after the choice of candidates is shared: the condition is
+// evaluated for each pair either way, so the hash decides how much work is
+// done and never which rows join.
+//
+// It is always the right side that is hashed, rather than the smaller one.
+// There are no row counts to choose by, and probing with the left side keeps
+// the output in the order the nested loop gives it: left order, then right
+// order within one left row.
+//
+// All five flavours share the loop. An outer join differs only in whether an
+// unmatched row is emitted padded with NULLs, which is two booleans decided
 // at build time.
 type joinOp struct {
 	left, right Operator
@@ -1190,6 +1213,20 @@ type joinOp struct {
 
 	leftWidth, rightWidth int
 	keepLeft, keepRight   bool
+
+	// leftKeys and rightKeys are the hash join keys, pair by pair, or empty
+	// for a nested loop. A left key reads a left row and a right key a right
+	// row.
+	leftKeys, rightKeys []Eval
+	// buckets maps a key's hash to the positions in rightRows that carry it.
+	// Positions rather than rows, because matched is indexed the same way.
+	buckets map[uint64][]int
+	seed    maphash.Seed
+	// all lists every position in rightRows, which is what a nested loop
+	// tries for each left row.
+	all []int
+	// cand is what the current left row is tried against: all, or one bucket.
+	cand []int
 
 	// rightRows is the materialised right side, filled on the first Next.
 	rightRows []Row
@@ -1202,7 +1239,7 @@ type joinOp struct {
 	cur      Row  // current left row
 	haveCur  bool // whether cur holds a row
 	curFound bool // whether cur has matched anything yet
-	j        int  // position in rightRows for the current left row
+	j        int  // position in cand for the current left row
 
 	// drain is the index into rightRows once the left side is exhausted and
 	// unmatched right rows are being emitted.
@@ -1229,7 +1266,65 @@ func (o *joinOp) build(ctx context.Context) error {
 	}
 	o.matched = make([]bool, len(o.rightRows))
 	o.built = true
+
+	if len(o.rightKeys) == 0 {
+		o.all = make([]int, len(o.rightRows))
+		for i := range o.all {
+			o.all[i] = i
+		}
+		return nil
+	}
+
+	o.seed = maphash.MakeSeed()
+	o.buckets = make(map[uint64][]int, len(o.rightRows))
+	for i, row := range o.rightRows {
+		sum, ok, err := o.hashKey(ctx, o.rightKeys, row)
+		if err != nil {
+			return err
+		}
+		// A row with a NULL key is filed nowhere: NULL equals nothing, so no
+		// left row can ever join it. It stays in rightRows, because a RIGHT
+		// or FULL join still owes it an unmatched row.
+		if ok {
+			o.buckets[sum] = append(o.buckets[sum], i)
+		}
+	}
 	return nil
+}
+
+// hashKey evaluates a row's join key and hashes it, or reports ok false when
+// any part of the key is NULL.
+//
+// Value.Hash is built so that values Compare finds equal hash alike, across
+// the numeric kinds too. That is the property this depends on: an integer
+// key on one side has to land in the same bucket as an equal decimal on the
+// other.
+func (o *joinOp) hashKey(ctx context.Context, keys []Eval, row Row) (sum uint64, ok bool, err error) {
+	var h maphash.Hash
+	h.SetSeed(o.seed)
+	for _, k := range keys {
+		v, err := k(ctx, o.args, row)
+		if err != nil {
+			return 0, false, err
+		}
+		if v.IsNull() {
+			return 0, false, nil
+		}
+		v.Hash(&h)
+	}
+	return h.Sum64(), true, nil
+}
+
+// candidates returns the positions of the right rows a left row could join.
+func (o *joinOp) candidates(ctx context.Context, left Row) ([]int, error) {
+	if len(o.leftKeys) == 0 {
+		return o.all, nil
+	}
+	sum, ok, err := o.hashKey(ctx, o.leftKeys, left)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return o.buckets[sum], nil
 }
 
 func (o *joinOp) Next(ctx context.Context) (Row, bool, error) {
@@ -1274,10 +1369,13 @@ func (o *joinOp) Next(ctx context.Context) (Row, bool, error) {
 			}
 			o.cur = row
 			o.haveCur, o.curFound, o.j = true, false, 0
+			if o.cand, err = o.candidates(ctx, row); err != nil {
+				return nil, false, err
+			}
 		}
 
-		if o.j < len(o.rightRows) {
-			i := o.j
+		if o.j < len(o.cand) {
+			i := o.cand[o.j]
 			o.j++
 			ok, err := o.match(ctx, o.cur, o.rightRows[i])
 			if err != nil {

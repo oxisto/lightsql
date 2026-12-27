@@ -258,3 +258,178 @@ func TestLookupForWrites(t *testing.T) {
 		})
 	}
 }
+
+// TestJoinPlans asserts where conditions end up around a join, and whether the
+// join is hashed. Moving a condition across an outer join in the wrong
+// direction changes the answer rather than the speed, so the cases that must
+// stay put are spelled out beside the ones that move.
+func TestJoinPlans(t *testing.T) {
+	p := newPlanner(t, schema...)
+
+	tests := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{
+			name: "an equality between the sides is hashed",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = t.id`,
+			want: tree("Project", "  HashJoin INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "an inequality is not",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id < t.id`,
+			want: tree("Project", "  Join INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "an equality within one side is a filter, not a key",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = u.x`,
+			want: tree("Project", "  Join CROSS", "    Scan t", "    Filter", "      Scan u"),
+		},
+		{
+			name: "USING is hashed",
+			sql:  `SELECT * FROM t JOIN u USING (id)`,
+			want: tree("Project", "  HashJoin INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "expressions over each side are keys",
+			sql:  `SELECT * FROM t JOIN u ON t.id + 1 = u.t_id * 2`,
+			want: tree("Project", "  HashJoin INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "an expression mixing the sides is not a key",
+			sql:  `SELECT * FROM t JOIN u ON t.id + u.x = 3`,
+			want: tree("Project", "  Join INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "a comma join with its condition in WHERE is an inner hash join",
+			sql:  `SELECT * FROM t, u WHERE u.t_id = t.id`,
+			want: tree("Project", "  HashJoin INNER", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "a cross join stays one",
+			sql:  `SELECT * FROM t CROSS JOIN u`,
+			want: tree("Project", "  Join CROSS", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "WHERE on one table moves below the join and reaches its index",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = t.id WHERE t.id = 1 AND u.x > 2`,
+			want: tree(
+				"Project",
+				"  HashJoin INNER",
+				"    Filter",
+				"      IndexScan t (id)",
+				"    Filter",
+				"      Scan u",
+			),
+		},
+		{
+			name: "ON conditions of an inner join move the same way",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = t.id AND t.a = 1 AND u.id = 2`,
+			want: tree(
+				"Project",
+				"  HashJoin INNER",
+				"    Filter",
+				"      IndexScan t (a)",
+				"    Filter",
+				"      IndexScan u (id)",
+			),
+		},
+		{
+			name: "a condition reaches the innermost table of a chain",
+			sql: `SELECT * FROM t JOIN u ON u.t_id = t.id JOIN u AS v ON v.id = u.x
+				WHERE t.a = 1 AND v.x = 2`,
+			want: tree(
+				"Project",
+				"  HashJoin INNER",
+				"    HashJoin INNER",
+				"      Filter",
+				"        IndexScan t (a)",
+				"      Scan u",
+				"    Filter",
+				"      Scan u",
+			),
+		},
+		{
+			name: "a condition with no column stays above the join",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = t.id WHERE $1 = 1`,
+			want: tree("Project", "  Filter", "    HashJoin INNER", "      Scan t", "      Scan u"),
+		},
+		{
+			name: "a condition holding a subquery stays above the join",
+			sql:  `SELECT * FROM t JOIN u ON u.t_id = t.id WHERE t.a = (SELECT 1)`,
+			want: tree(
+				"Project",
+				"  Filter",
+				"    HashJoin INNER",
+				"      Scan t",
+				"      Scan u",
+				"    Subquery",
+				"      Project",
+				"        SingleRow",
+			),
+		},
+		{
+			name: "LEFT JOIN: WHERE on the preserved side moves down",
+			sql:  `SELECT * FROM t LEFT JOIN u ON u.t_id = t.id WHERE t.id = 1`,
+			want: tree(
+				"Project",
+				"  HashJoin LEFT",
+				"    Filter",
+				"      IndexScan t (id)",
+				"    Scan u",
+			),
+		},
+		{
+			name: "LEFT JOIN: WHERE on the padded side stays above",
+			sql:  `SELECT * FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.id IS NULL`,
+			want: tree("Project", "  Filter", "    HashJoin LEFT", "      Scan t", "      Scan u"),
+		},
+		{
+			name: "LEFT JOIN: WHERE relating the sides stays above",
+			sql:  `SELECT * FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.x = t.a`,
+			want: tree("Project", "  Filter", "    HashJoin LEFT", "      Scan t", "      Scan u"),
+		},
+		{
+			name: "LEFT JOIN: ON over the padded side filters it",
+			sql:  `SELECT * FROM t LEFT JOIN u ON u.t_id = t.id AND u.id = 1`,
+			want: tree(
+				"Project",
+				"  HashJoin LEFT",
+				"    Scan t",
+				"    Filter",
+				"      IndexScan u (id)",
+			),
+		},
+		{
+			name: "LEFT JOIN: ON over the preserved side stays in the join",
+			sql:  `SELECT * FROM t LEFT JOIN u ON u.t_id = t.id AND t.id = 1`,
+			want: tree("Project", "  HashJoin LEFT", "    Scan t", "    Scan u"),
+		},
+		{
+			name: "RIGHT JOIN mirrors LEFT",
+			sql:  `SELECT * FROM t RIGHT JOIN u ON u.t_id = t.id AND t.id = 1 WHERE u.id = 2 AND t.a = 3`,
+			want: tree(
+				"Project",
+				"  Filter",
+				"    HashJoin RIGHT",
+				"      Filter",
+				"        IndexScan t (id)",
+				"      Filter",
+				"        IndexScan u (id)",
+			),
+		},
+		{
+			name: "FULL JOIN: nothing moves",
+			sql:  `SELECT * FROM t FULL JOIN u ON u.t_id = t.id AND t.id = 1 WHERE u.id = 2`,
+			want: tree("Project", "  Filter", "    HashJoin FULL", "      Scan t", "      Scan u"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p.query(tt.sql); got != tt.want {
+				t.Errorf("%s\ngot:\n%swant:\n%s", tt.sql, got, tt.want)
+			}
+		})
+	}
+}
