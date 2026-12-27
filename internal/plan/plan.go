@@ -250,6 +250,37 @@ type Scan struct {
 	Cols []ResultColumn
 }
 
+// Lookup is an equality probe into one of a table's indexes: the columns of
+// the index, and for each the expression its value must equal.
+//
+// The keys do not depend on the row being read -- a literal, a placeholder, a
+// column of an enclosing query -- so they are evaluated once per execution and
+// the index is asked a single question.
+//
+// It carries column ordinals and not the index itself. A plan is kept for as
+// long as its prepared statement is, and the index can be dropped in the
+// meantime; naming the columns lets the executor ask the table whether it can
+// still answer, and scan when it cannot.
+type Lookup struct {
+	// Columns are the ordinals of the index's columns, in the index's order.
+	Columns []int
+	// Keys holds one expression per column.
+	Keys []Expr
+}
+
+// IndexScan reads the rows of a table that an index finds for a key, instead
+// of every row.
+//
+// It always sits under the Filter it was derived from, and that Filter keeps
+// its whole predicate. The scan is therefore free to return more than was
+// asked for -- every row, if the index has gone -- and the answer stays right;
+// what the index buys is that it usually returns very few.
+type IndexScan struct {
+	Table  *catalog.Table
+	Lookup Lookup
+	Cols   []ResultColumn
+}
+
 // SystemScan reads one of the computed catalog views.
 //
 // It is a separate node from Scan because there is nothing to scan: the rows do
@@ -393,6 +424,7 @@ type Limit struct {
 
 func (n *SingleRow) Result() []ResultColumn  { return nil }
 func (n *Scan) Result() []ResultColumn       { return n.Cols }
+func (n *IndexScan) Result() []ResultColumn  { return n.Cols }
 func (n *SetOp) Result() []ResultColumn      { return n.Cols }
 func (n *SystemScan) Result() []ResultColumn { return n.Cols }
 func (n *Filter) Result() []ResultColumn     { return n.Input.Result() }
@@ -405,6 +437,7 @@ func (n *Limit) Result() []ResultColumn      { return n.Input.Result() }
 
 func (*SingleRow) planNode()  {}
 func (*Scan) planNode()       {}
+func (*IndexScan) planNode()  {}
 func (*SetOp) planNode()      {}
 func (*SystemScan) planNode() {}
 func (*Filter) planNode()     {}
@@ -553,11 +586,14 @@ type Assignment struct {
 //
 // Unlike a query, this is not built on a Scan node. Row modification needs to
 // identify the storage slot a row occupies, which the row itself does not carry,
-// so the executor walks the table directly. Once indexes exist and the optimizer
-// can choose an access path, this becomes a node over a scan.
+// so the executor walks the table directly. The access path is still chosen by
+// the optimizer: Lookup says which index finds the candidate rows.
 type Update struct {
-	Table       *catalog.Table
-	Where       Expr // nil means every row
+	Table *catalog.Table
+	Where Expr // nil means every row
+	// Lookup is the index probe that finds the rows Where can match, or nil to
+	// read them all. Where is applied to whatever it finds, as with IndexScan.
+	Lookup      *Lookup
 	Assignments []Assignment
 	Checks      []Check
 	Returning   *Returning
@@ -565,8 +601,11 @@ type Update struct {
 
 // Delete removes rows matching Where.
 type Delete struct {
-	Table     *catalog.Table
-	Where     Expr // nil means every row
+	Table *catalog.Table
+	Where Expr // nil means every row
+	// Lookup is the index probe that finds the rows Where can match, or nil to
+	// read them all.
+	Lookup    *Lookup
 	Returning *Returning
 }
 

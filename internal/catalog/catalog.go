@@ -170,15 +170,19 @@ type Referencing struct {
 
 // Index is a secondary index.
 //
-// lightsql builds no physical structure for one: there is no index selection in
-// the planner yet, so a plain index changes nothing a query can observe and is
-// recorded only so that a schema reads back as it was written. A UNIQUE index
-// is different -- it is a constraint, enforced like any other.
+// Every index is backed by a hash structure over its columns in the table's
+// heap, which is what the planner reaches for when a query asks for those
+// columns by equality; see Table.Lookup. A UNIQUE index is a constraint as
+// well, enforced like any other.
 //
 // Where holds a partial index's predicate as written; see Column.Default for
 // why the catalog stores syntax rather than a bound expression. A row the
 // predicate does not select is not covered by the index, so a unique partial
-// index constrains only the rows it applies to.
+// index constrains only the rows it applies to. The structure behind a partial
+// index files every row all the same: a lookup re-checks the statement's whole
+// predicate against what it finds, so covering more rows than the predicate
+// selects costs some memory and can never produce a wrong answer, whereas
+// deciding from here whether a query implies the predicate could.
 type Index struct {
 	Name    string
 	Columns []int
@@ -312,6 +316,63 @@ func (t *Table) Rows(tx *storage.Tx) [][]types.Value {
 	return out
 }
 
+// Lookup returns the row versions visible to a transaction whose columns cols
+// equal key, found through an index rather than by reading the table.
+//
+// ok is false when no index covers exactly those columns, in that order, and
+// the caller then has to Scan and compare for itself. That is an ordinary
+// outcome, not an error: a plan outlives the statement that made it, and the
+// index it was planned around can have been dropped since.
+//
+// A NULL in key matches nothing, as SQL equality demands.
+func (t *Table) Lookup(tx *storage.Tx, cols []int, key []types.Value) (versions []*storage.Version, ok bool) {
+	return t.heap.Lookup(tx.Snapshot(), tx.ID, cols, key)
+}
+
+// Key is a set of columns that can be looked up by equality through an index.
+type Key struct {
+	// Columns are the ordinals, in the order Lookup takes the values.
+	Columns []int
+	// Unique marks a key that at most one visible row can carry, which makes
+	// it the better choice when two keys could answer the same predicate.
+	Unique bool
+}
+
+// Keys lists the column sets Lookup can answer: the primary key, each UNIQUE
+// constraint and each index.
+//
+// A partial unique index is listed as not unique. It promises one row per key
+// only among the rows its predicate selects, and the structure behind it
+// covers them all.
+func (t *Table) Keys() []Key {
+	keys := make([]Key, 0, len(t.Constraints)+len(t.Indexes))
+	for _, c := range t.Constraints {
+		keys = append(keys, Key{Columns: c.Columns, Unique: true})
+	}
+	for _, ix := range t.Indexes {
+		keys = append(keys, Key{Columns: ix.Columns, Unique: ix.Unique && ix.Where == nil})
+	}
+	return keys
+}
+
+// buildIndex makes sure the heap has a hash index over the given columns.
+func (t *Table) buildIndex(cols []int) {
+	missing := make([]types.Value, len(cols))
+	for i, ord := range cols {
+		missing[i] = t.Columns[ord].Missing
+	}
+	t.heap.EnsureIndex(cols, missing)
+}
+
+// keyed reports whether a constraint or an index still needs the structure
+// over these columns. Two indexes over the same columns share one, so dropping
+// the first must not take it away from the second.
+func (t *Table) keyed(cols []int) bool {
+	return slices.ContainsFunc(t.Keys(), func(k Key) bool {
+		return slices.Equal(k.Columns, cols)
+	})
+}
+
 // Values returns a version's row at the table's current width.
 //
 // A row written before an ADD COLUMN is shorter than the table, and the columns
@@ -374,6 +435,13 @@ func (t *Table) SetMissing(ordinal int, v types.Value) error {
 			"table %q has no column %d to restore a missing value for", t.QualifiedName(), ordinal)
 	}
 	t.Columns[ordinal].Missing = v
+	// An index files a short row under its missing value, so one that covers
+	// this column has to hear that the value changed.
+	for _, k := range t.Keys() {
+		if slices.Contains(k.Columns, ordinal) {
+			t.buildIndex(k.Columns)
+		}
+	}
 	return nil
 }
 
@@ -901,6 +969,11 @@ func (c *Catalog) CreateTable(t *Table, ifNotExists bool) (created bool, err err
 		return false, err
 	}
 	t.heap = storage.NewHeap(c.mgr)
+	// The primary key and each UNIQUE constraint get their index now, while the
+	// table is empty, so there is never a row the index has not seen.
+	for _, k := range t.Keys() {
+		t.buildIndex(k.Columns)
+	}
 	t.defaultEval = c.defaultEval
 	t.predCompiler = c.predCompiler
 
@@ -1155,6 +1228,9 @@ func (c *Catalog) CreateIndex(schema, table string, ix Index, ifNotExists bool) 
 		return false, pgerr.Newf(pgerr.UndefinedTable, "relation %q does not exist", table)
 	}
 	t.Indexes = append(t.Indexes, ix)
+	// Built from the rows already stored, so an index added to a table that
+	// has data answers for all of it at once.
+	t.buildIndex(ix.Columns)
 	return true, nil
 }
 
@@ -1172,7 +1248,11 @@ func (c *Catalog) DropIndex(schema, name string, ifExists bool) error {
 			continue
 		}
 		if i := slices.IndexFunc(t.Indexes, func(ix Index) bool { return ix.Name == name }); i >= 0 {
+			cols := t.Indexes[i].Columns
 			t.Indexes = slices.Delete(t.Indexes, i, i+1)
+			if !t.keyed(cols) {
+				t.heap.DropIndex(cols)
+			}
 			return nil
 		}
 	}

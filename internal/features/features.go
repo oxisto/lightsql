@@ -168,11 +168,14 @@ var Groups = []Group{
 				SQL:   "ALTER TABLE t ADD COLUMN added INT NOT NULL DEFAULT 0; ALTER TABLE t ALTER COLUMN added DROP NOT NULL"},
 			{Name: "CREATE INDEX", Parse: Yes, Exec: Partial,
 				Note: "UNIQUE and partial indexes are enforced as constraints, including a " +
-					"partial one whose predicate decides which rows it covers. A plain index " +
-					"is recorded but builds no structure and is never chosen, because there " +
-					"is no index selection in the planner yet -- so it costs nothing and " +
-					"speeds nothing up. DROP INDEX is supported; expression indexes and a " +
-					"per-column sort order are not",
+					"partial one whose predicate decides which rows it covers. Every index, " +
+					"primary key and UNIQUE constraint is a hash index, chosen when a " +
+					"WHERE clause requires each of its columns to equal a literal, a " +
+					"parameter or a column of an enclosing query -- in SELECT, UPDATE and " +
+					"DELETE, and inside a subquery. It answers equality only: a range, " +
+					"an ORDER BY or a prefix of a multi-column index still reads the table. " +
+					"DROP INDEX is supported; expression indexes and a per-column sort " +
+					"order are not",
 				Setup: probeTable,
 				SQL:   "CREATE INDEX i ON t (a)"},
 			{Name: "CREATE VIEW", Parse: Planned, Exec: Planned, SQL: "CREATE VIEW v AS SELECT 1"},
