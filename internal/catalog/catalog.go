@@ -310,6 +310,13 @@ func (t *Table) Scan(tx *storage.Tx) []*storage.Version {
 	return t.heap.Scan(tx.Snapshot(), tx.ID)
 }
 
+// Cursor returns a cursor over the row versions visible to a transaction,
+// for a reader that wants them one at a time rather than as a list; see
+// storage.Cursor.
+func (t *Table) Cursor(tx *storage.Tx) *storage.Cursor {
+	return t.heap.Cursor(tx.Snapshot(), tx.ID)
+}
+
 // Rows returns the values visible to a transaction, for callers that only read.
 func (t *Table) Rows(tx *storage.Tx) [][]types.Value {
 	versions := t.Scan(tx)

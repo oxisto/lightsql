@@ -101,7 +101,7 @@ func (e *Engine) BeginTx(iso storage.Isolation, readOnly bool) *storage.Tx {
 // than two, which is what stops the two from drifting apart in their handling
 // of visibility or constraint checking.
 func (e *Engine) implicitTx() *storage.Tx {
-	return e.mgr.BeginTx(storage.ReadCommitted, e.readOnly)
+	return e.mgr.BeginStatementTx(e.readOnly)
 }
 
 // run executes fn inside tx when one is given, or inside a fresh implicit
