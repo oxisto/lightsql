@@ -174,6 +174,10 @@ var Groups = []Group{
 					"parameter or a column of an enclosing query -- in SELECT, UPDATE and " +
 					"DELETE, and inside a subquery. It answers equality only: a range, " +
 					"an ORDER BY or a prefix of a multi-column index still reads the table. " +
+					"Uniqueness and foreign keys are checked through it too, for the rows " +
+					"a statement wrote, so a write does not read the table; a key that a " +
+					"concurrent, unfinished transaction also holds fails with 40001 " +
+					"where PostgreSQL would wait. " +
 					"DROP INDEX is supported; expression indexes and a per-column sort " +
 					"order are not",
 				Setup: probeTable,

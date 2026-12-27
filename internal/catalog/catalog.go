@@ -275,16 +275,20 @@ func (t *Table) ColumnIndex(name string) int {
 //
 // The row must already be the right width and coerced to each column's type by
 // the binder.
-func (t *Table) Insert(tx *storage.Tx, row []types.Value) error {
+//
+// The version written is returned so the statement can hand it to CheckWritten
+// once it has finished: uniqueness and foreign keys are judged then, and only
+// for the rows the statement wrote.
+func (t *Table) Insert(tx *storage.Tx, row []types.Value) (*storage.Version, error) {
 	if err := t.checkRow(row); err != nil {
-		return err
+		return nil, err
 	}
 	v := t.heap.Insert(tx.ID, row)
 	// The row is logged rather than copied first because a version's values are
 	// never mutated once it is linked in, which is the same property that lets
 	// a reader hold one without copying.
 	tx.Log(wal.InsertRecord(t.QualifiedName(), uint64(v.ID), row))
-	return nil
+	return v, nil
 }
 
 // Load places a row read back from the log, with the id it was written under.
@@ -399,18 +403,19 @@ func (t *Table) Values(v *storage.Version) []types.Value {
 //
 // The old version is marked deleted by this transaction and a new one is
 // written, so a reader on an older snapshot still sees the old values.
-func (t *Table) Update(tx *storage.Tx, old *storage.Version, vals []types.Value) error {
+// The new version is returned for the same reason Insert returns one.
+func (t *Table) Update(tx *storage.Tx, old *storage.Version, vals []types.Value) (*storage.Version, error) {
 	if err := t.checkRow(vals); err != nil {
-		return err
+		return nil, err
 	}
 	if err := t.heap.Delete(tx.ID, old); err != nil {
-		return err
+		return nil, err
 	}
 	v := t.heap.Insert(tx.ID, vals)
 	name := t.QualifiedName()
 	tx.Log(wal.DeleteRecord(name, uint64(old.ID)))
 	tx.Log(wal.InsertRecord(name, uint64(v.ID), vals))
-	return nil
+	return v, nil
 }
 
 // Delete removes a row version.
@@ -519,26 +524,6 @@ func (c *Catalog) SetPredicateCompiler(fn PredicateCompiler) { c.predCompiler = 
 // that evaluates it over one row.
 type PredicateCompiler func(expr ast.Expr, t *Table) (func(row []types.Value) (bool, error), error)
 
-// CheckForeignKeys verifies that every row this transaction can see satisfies
-// the table's outgoing references.
-//
-// It runs once at the end of a statement, like the uniqueness check, so a
-// statement that temporarily points at a row it is about to insert is judged on
-// where it ends up rather than on the order its rows happened to be written.
-func (t *Table) CheckForeignKeys(tx *storage.Tx) error {
-	if len(t.ForeignKeys) == 0 {
-		return nil
-	}
-	for _, row := range t.Rows(tx) {
-		for i := range t.ForeignKeys {
-			if err := t.checkReference(tx, &t.ForeignKeys[i], row); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // checkReference verifies one row against one foreign key.
 func (t *Table) checkReference(tx *storage.Tx, fk *ForeignKey, row []types.Value) error {
 	// A NULL anywhere in the key satisfies the constraint. This is SQL's MATCH
@@ -566,26 +551,70 @@ func (t *Table) checkReference(tx *storage.Tx, fk *ForeignKey, row []types.Value
 // parentHasKey reports whether the referenced table holds a row matching the
 // child's key, as seen by this transaction.
 //
-// It is a scan of the parent per row checked. There are no indexes yet, so the
-// cost of an insert is proportional to the parent table; an index on the
-// referenced columns is the first thing that would fix it.
+// The referenced columns are a primary key or a UNIQUE constraint, so this is
+// an index lookup and its cost does not depend on the size of the parent.
 func parentHasKey(tx *storage.Tx, fk *ForeignKey, child []types.Value) bool {
-	for _, prow := range fk.Parent.Rows(tx) {
-		if matchesKey(child, fk.Columns, prow, fk.ParentCols) {
-			return true
-		}
-	}
-	return false
+	return len(fk.Parent.Matching(tx, fk.ParentCols, keyAt(child, fk.Columns))) > 0
 }
 
-// matchesKey reports whether two rows agree across a pair of column lists.
-func matchesKey(a []types.Value, aCols []int, b []types.Value, bCols []int) bool {
-	for i, ord := range aCols {
-		if !types.Equal(a[ord], b[bCols[i]]) {
-			return false
+// keyAt picks the given columns out of a row.
+func keyAt(row []types.Value, cols []int) []types.Value {
+	key := make([]types.Value, len(cols))
+	for i, ord := range cols {
+		key[i] = row[ord]
+	}
+	return key
+}
+
+// Matching returns the row versions visible to a transaction whose columns
+// cols equal key, by whatever means the table has.
+//
+// It is Lookup for a caller that needs the answer whether or not there is an
+// index: a foreign key may list its columns in a different order from the
+// index over them, and the referencing side of one need not be indexed at all.
+// An index over the same columns in another order is used with the key
+// rearranged, and failing that the table is read.
+//
+// A NULL in key matches nothing.
+func (t *Table) Matching(tx *storage.Tx, cols []int, key []types.Value) []*storage.Version {
+	if versions, ok := t.Lookup(tx, cols, key); ok {
+		return versions
+	}
+	for _, k := range t.Keys() {
+		if len(k.Columns) != len(cols) {
+			continue
+		}
+		reordered := make([]types.Value, len(key))
+		same := true
+		for i, ord := range k.Columns {
+			j := slices.Index(cols, ord)
+			if j < 0 {
+				same = false
+				break
+			}
+			reordered[i] = key[j]
+		}
+		if !same {
+			continue
+		}
+		if versions, ok := t.Lookup(tx, k.Columns, reordered); ok {
+			return versions
 		}
 	}
-	return true
+
+	if slices.ContainsFunc(key, types.Value.IsNull) {
+		return nil
+	}
+	var out []*storage.Version
+	for _, v := range t.Scan(tx) {
+		vals := t.Values(v)
+		if slices.EqualFunc(cols, key, func(ord int, want types.Value) bool {
+			return types.Equal(vals[ord], want)
+		}) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // ChildrenOf returns the rows of referencing tables that point at the given
@@ -596,16 +625,11 @@ func (t *Table) ChildrenOf(tx *storage.Tx, parent []types.Value) []ChildRows {
 
 	var out []ChildRows
 	for _, ref := range t.referencedBy {
-		var rows []*storage.Version
-		for _, v := range ref.Child.Scan(tx) {
-			vals := ref.Child.Values(v)
-			if anyNull(vals, ref.FK.Columns) {
-				continue // an unspecified reference points at nothing
-			}
-			if matchesKey(vals, ref.FK.Columns, parent, ref.FK.ParentCols) {
-				rows = append(rows, v)
-			}
-		}
+		// A child whose reference has a NULL in it points at nothing, and
+		// Matching never returns one: a NULL equals no key. Whether this reads
+		// the child or probes it depends on whether the referencing columns
+		// are indexed, which, as in PostgreSQL, is up to the schema.
+		rows := ref.Child.Matching(tx, ref.FK.Columns, keyAt(parent, ref.FK.ParentCols))
 		if len(rows) > 0 {
 			out = append(out, ChildRows{Ref: ref, Rows: rows})
 		}
@@ -636,27 +660,184 @@ type ChildRows struct {
 	Rows []*storage.Version
 }
 
-// CheckConstraints validates the table's uniqueness constraints over the rows
-// the transaction can now see.
+// CheckWritten verifies the table's uniqueness constraints and foreign keys
+// for the row versions a statement wrote.
 //
 // It runs once at the end of a statement rather than per row, which is what
-// PostgreSQL does by deferring the check. That matters twice over: a row keeping
-// its own value must not conflict with itself, and `UPDATE t SET a = a + 1`
-// passes through states that collide but ends in one that does not.
-func (t *Table) CheckConstraints(tx *storage.Tx) error {
-	if len(t.Constraints) == 0 && !t.hasUniqueIndex() {
-		return nil
-	}
-	return t.checkUnique(t.Rows(tx))
-}
-
-func (t *Table) hasUniqueIndex() bool {
-	for _, ix := range t.Indexes {
-		if ix.Unique {
-			return true
+// PostgreSQL does by deferring the check. That matters twice over: a row
+// keeping its own value must not conflict with itself, and `UPDATE t SET a = a
+// + 1` passes through states that collide but ends in one that does not. For
+// a foreign key it means a statement is judged on where its rows end up, not
+// on the order they happened to be written in.
+//
+// Only what the statement wrote is examined. The table satisfied its
+// constraints before the statement began, so a violation has to involve a row
+// the statement wrote, and each of those is one index lookup away from the
+// rows it could collide with. Checking the whole table instead made every
+// write cost as much as reading it.
+func (t *Table) CheckWritten(tx *storage.Tx, written []*storage.Version) error {
+	// A statement can write a row and then replace it again -- a cascade, or
+	// an upsert landing on a row the same statement inserted -- and a version
+	// it has already superseded is not a row any more.
+	rows := make([][]types.Value, 0, len(written))
+	for _, v := range written {
+		if t.heap.Sees(tx.Snapshot(), tx.ID, v) {
+			rows = append(rows, t.Values(v))
 		}
 	}
-	return false
+	if len(rows) == 0 {
+		return nil
+	}
+
+	uniques, err := t.uniques()
+	if err != nil {
+		return err
+	}
+	for _, u := range uniques {
+		for _, row := range rows {
+			if err := t.checkUniqueRow(tx, u, row); err != nil {
+				return err
+			}
+		}
+	}
+	for _, row := range rows {
+		for i := range t.ForeignKeys {
+			if err := t.checkReference(tx, &t.ForeignKeys[i], row); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// unique is one uniqueness requirement, from a constraint or a unique index,
+// in the form the checks consume.
+type unique struct {
+	cols []int
+	// covers reports whether a row falls under a partial index, or is nil for
+	// a requirement that covers every row.
+	covers func(row []types.Value) (bool, error)
+	// violation builds the error for a row that collides.
+	violation func(row []types.Value) error
+}
+
+// uniques lists the table's uniqueness requirements.
+//
+// A partial index's predicate is compiled here, once per check, rather than
+// per row: compiling per row would re-bind the same expression for every row
+// examined.
+func (t *Table) uniques() ([]unique, error) {
+	out := make([]unique, 0, len(t.Constraints)+len(t.Indexes))
+	for _, c := range t.Constraints {
+		out = append(out, unique{cols: c.Columns, violation: func(row []types.Value) error {
+			return t.uniqueViolation(c, row)
+		}})
+	}
+	for _, ix := range t.Indexes {
+		if !ix.Unique {
+			continue
+		}
+		u := unique{cols: ix.Columns, violation: func(row []types.Value) error {
+			return t.indexViolation(ix, row)
+		}}
+		if ix.Where != nil {
+			if t.predCompiler == nil {
+				return nil, pgerr.Newf(pgerr.InternalError,
+					"no predicate compiler installed for %q", t.Name)
+			}
+			var err error
+			if u.covers, err = t.predCompiler(ix.Where, t); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// covered reports whether a row is subject to a uniqueness requirement.
+//
+// A NULL is never equal to anything, including another NULL, so a row with a
+// NULL in any key column cannot violate the constraint. This is why UNIQUE
+// permits any number of NULLs -- the single most surprising rule in this area,
+// and one that using the grouping form of equality would silently get wrong.
+//
+// For a partial index only true selects a row, so a predicate that is false or
+// unknown leaves it outside the index -- the same rule a WHERE clause follows.
+func (u unique) covered(row []types.Value) (bool, error) {
+	if anyNull(row, u.cols) {
+		return false, nil
+	}
+	if u.covers == nil {
+		return true, nil
+	}
+	return u.covers(row)
+}
+
+// checkUniqueRow verifies that a row the statement wrote is the only one
+// carrying its key.
+func (t *Table) checkUniqueRow(tx *storage.Tx, u unique, row []types.Value) error {
+	in, err := u.covered(row)
+	if err != nil || !in {
+		return err
+	}
+	key := keyAt(row, u.cols)
+
+	// The row itself is among the matches, so one is the count that passes.
+	holders := 0
+	for _, v := range t.Matching(tx, u.cols, key) {
+		in, err := u.covered(t.Values(v))
+		if err != nil {
+			return err
+		}
+		if in {
+			holders++
+		}
+	}
+	if holders > 1 {
+		return u.violation(row)
+	}
+
+	// What this transaction can see is not all there is. A concurrent
+	// transaction may hold the same key in a row the snapshot hides, and two
+	// transactions each checking only their own view would both pass.
+	unseen, ok := t.heap.LookupUnseen(tx.Snapshot(), tx.ID, u.cols, key)
+	if !ok {
+		return nil
+	}
+	taken, err := t.anyCovered(u, unseen.Committed)
+	if err != nil {
+		return err
+	}
+	if taken {
+		// It committed after this snapshot was taken. The key is taken, and
+		// PostgreSQL reports it as the duplicate it is.
+		return u.violation(row)
+	}
+	contended, err := t.anyCovered(u, unseen.Pending)
+	if err != nil {
+		return err
+	}
+	if contended {
+		// The other transaction has not finished, so whether the key is taken
+		// is not yet decided. PostgreSQL waits to find out; lightsql has no
+		// lock to wait on, and answers as it does for two transactions
+		// updating one row: the later one is told to retry.
+		return storage.ErrWriteConflict
+	}
+	return nil
+}
+
+// anyCovered reports whether any of the versions falls under a uniqueness
+// requirement.
+func (t *Table) anyCovered(u unique, versions []*storage.Version) (bool, error) {
+	for _, v := range versions {
+		in, err := u.covered(t.Values(v))
+		if err != nil || in {
+			return in, err
+		}
+	}
+	return false, nil
 }
 
 // checkRow enforces the per-row constraints. The caller must hold the write
@@ -723,107 +904,42 @@ func digitsBefore(d *types.Decimal) int {
 	return len(whole)
 }
 
-// checkUnique verifies every uniqueness constraint over a whole row set.
+// duplicated returns a row whose key another of the rows already carries
+// under a uniqueness requirement, or nil when there is none.
 //
-// The update path validates the result as a whole rather than testing each
-// changed row against the others, which is what PostgreSQL does by deferring the
-// check to the end of the statement. That matters twice over: a row keeping its
-// own value must not conflict with itself, and `UPDATE t SET a = a + 1` passes
-// through states that collide but ends in a state that does not.
-//
-// The caller must hold the write lock.
-func (t *Table) checkUnique(rows [][]types.Value) error {
-	for _, c := range t.Constraints {
-		if err := t.checkUniqueOver(rows, c.Columns, nil, func(row []types.Value) error {
-			return t.uniqueViolation(c, row)
-		}); err != nil {
-			return err
-		}
-	}
-
-	for _, ix := range t.Indexes {
-		if !ix.Unique {
-			continue
-		}
-		// A partial index constrains only the rows its predicate selects, so
-		// the predicate is compiled once here and consulted per row. Compiling
-		// per row would re-bind the same expression for every row of the table.
-		var covers func(row []types.Value) (bool, error)
-		if ix.Where != nil {
-			if t.predCompiler == nil {
-				return pgerr.Newf(pgerr.InternalError,
-					"no predicate compiler installed for %q", t.Name)
-			}
-			var err error
-			if covers, err = t.predCompiler(ix.Where, t); err != nil {
-				return err
-			}
-		}
-		if err := t.checkUniqueOver(rows, ix.Columns, covers, func(row []types.Value) error {
-			return t.indexViolation(ix, row)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// checkUniqueOver verifies that no two covered rows agree on the key columns.
-//
-// covers is nil for a total constraint and reports membership for a partial
-// one. Rows are grouped by hash so the check is linear rather than quadratic;
-// candidates in a bucket are still compared properly, since a hash collision is
-// not a duplicate.
-func (t *Table) checkUniqueOver(
-	rows [][]types.Value,
-	cols []int,
-	covers func(row []types.Value) (bool, error),
-	violation func(row []types.Value) error,
-) error {
-	// Rows are grouped by hash so the check is linear rather than quadratic.
-	// The candidates in a bucket are still compared properly, since a hash
-	// collision is not a duplicate.
+// This is the check over a whole row set, for the one case that has no
+// written rows to start from: a unique index created over a table that
+// already holds data. Rows are grouped by hash so the check is linear rather
+// than quadratic; candidates in a bucket are still compared properly, since a
+// hash collision is not a duplicate.
+func duplicated(rows [][]types.Value, u unique) ([]types.Value, error) {
 	buckets := make(map[uint64][]int, len(rows))
 	seed := maphash.MakeSeed()
 
 	for i, row := range rows {
-		// A NULL is never equal to anything, including another NULL, so a row
-		// with a NULL in any key column cannot violate the constraint. This is
-		// why UNIQUE permits any number of NULLs — the single most surprising
-		// rule in this area, and one that using the grouping form of equality
-		// would silently get wrong.
-		if anyNull(row, cols) {
-			continue
+		in, err := u.covered(row)
+		if err != nil {
+			return nil, err
 		}
-		if covers != nil {
-			// Only true selects a row, so a predicate that is false or unknown
-			// leaves it outside the index — the same rule a WHERE clause
-			// follows, and the reason a NULL column does not join a partial
-			// index written about it.
-			in, err := covers(row)
-			if err != nil {
-				return err
-			}
-			if !in {
-				continue
-			}
+		if !in {
+			continue
 		}
 
 		var h maphash.Hash
 		h.SetSeed(seed)
-		for _, ord := range cols {
+		for _, ord := range u.cols {
 			row[ord].Hash(&h)
 		}
 		sum := h.Sum64()
 
 		for _, j := range buckets[sum] {
-			if keyEqual(row, rows[j], cols) {
-				return violation(row)
+			if keyEqual(row, rows[j], u.cols) {
+				return row, nil
 			}
 		}
 		buckets[sum] = append(buckets[sum], i)
 	}
-	return nil
+	return nil, nil
 }
 
 func anyNull(row []types.Value, cols []int) bool {
@@ -1197,7 +1313,11 @@ func (c *Catalog) SetNotNull(tx *storage.Tx, schema, table, column string, notNu
 //
 // Index names live in one namespace per schema, as in PostgreSQL, so a name
 // already taken on another table is a conflict rather than a shadowing.
-func (c *Catalog) CreateIndex(schema, table string, ix Index, ifNotExists bool) (created bool, err error) {
+//
+// A unique index is checked against the rows the transaction can see before
+// it is accepted. From then on uniqueness is verified only for rows as they
+// are written, so a duplicate let in here would never be noticed.
+func (c *Catalog) CreateIndex(tx *storage.Tx, schema, table string, ix Index, ifNotExists bool) (created bool, err error) {
 	if err := c.checkWritableRelation(schema, table); err != nil {
 		return false, err
 	}
@@ -1228,10 +1348,42 @@ func (c *Catalog) CreateIndex(schema, table string, ix Index, ifNotExists bool) 
 		return false, pgerr.Newf(pgerr.UndefinedTable, "relation %q does not exist", table)
 	}
 	t.Indexes = append(t.Indexes, ix)
+	if ix.Unique {
+		if err := t.checkNewUnique(tx, ix); err != nil {
+			t.Indexes = t.Indexes[:len(t.Indexes)-1]
+			return false, err
+		}
+	}
 	// Built from the rows already stored, so an index added to a table that
 	// has data answers for all of it at once.
 	t.buildIndex(ix.Columns)
 	return true, nil
+}
+
+// checkNewUnique verifies that the rows already stored satisfy a unique index
+// that has just been added as the table's last.
+func (t *Table) checkNewUnique(tx *storage.Tx, ix Index) error {
+	uniques, err := t.uniques()
+	if err != nil {
+		return err
+	}
+	// uniques lists the constraints and then the unique indexes in order, so
+	// the index just appended is the last entry.
+	u := uniques[len(uniques)-1]
+	row, err := duplicated(t.Rows(tx), u)
+	if err != nil || row == nil {
+		return err
+	}
+
+	names := make([]string, len(ix.Columns))
+	vals := make([]string, len(ix.Columns))
+	for i, ord := range ix.Columns {
+		names[i] = t.Columns[ord].Name
+		vals[i] = row[ord].String()
+	}
+	return pgerr.Newf(pgerr.UniqueViolation, "could not create unique index %q", ix.Name).
+		WithDetail("Key (%s)=(%s) is duplicated.",
+			strings.Join(names, ", "), strings.Join(vals, ", "))
 }
 
 // DropIndex removes an index by name.
