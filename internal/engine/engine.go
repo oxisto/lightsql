@@ -152,7 +152,7 @@ func (e *Engine) Prepare(sql string) (*Prepared, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Prepared{eng: e, Params: countParams(sql), stmt: bound, sql: sql}, nil
+	return &Prepared{eng: e, Params: countParams(sql), stmt: plan.Optimize(bound), sql: sql}, nil
 }
 
 // ReturnsRows reports whether executing the statement produces a result set,
@@ -283,7 +283,7 @@ func (e *Engine) ExecBatch(ctx context.Context, tx *storage.Tx, sql string, args
 		if err != nil {
 			return 0, err
 		}
-		p := &Prepared{eng: e, stmt: bound, sql: st.Text}
+		p := &Prepared{eng: e, stmt: plan.Optimize(bound), sql: st.Text}
 		// Only a genuine query is drained for its rows. A data-modifying
 		// statement goes through Exec even when it has a RETURNING clause, so
 		// that it still reports how many rows it changed.

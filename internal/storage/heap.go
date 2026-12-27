@@ -66,8 +66,8 @@ func (v *Version) Visible(snap *Snapshot, self TxID) bool {
 //
 // Versions are kept in a flat slice in write order rather than in per-row
 // chains. A scan therefore walks them all and filters by visibility, which is
-// linear in the number of versions rather than live rows — acceptable at the
-// scale lightsql targets, and the cost that Vacuum exists to bound.
+// linear in the number of versions rather than live rows — the cost that Vacuum
+// exists to bound, and the one an index avoids for a lookup by key; see Lookup.
 type Heap struct {
 	// mgr resolves transaction outcomes. A heap cannot decide visibility on its
 	// own, so it holds the manager rather than being handed a status per call.
@@ -79,6 +79,11 @@ type Heap struct {
 	// per heap rather than global so that a log record only has to be unique
 	// within the table it names.
 	nextRow RowID
+	// indexes are the hash indexes over this heap. They live here, under the
+	// same lock as the versions, because the two must never disagree: a
+	// version that is in the heap and not yet in an index is a row a lookup
+	// silently misses.
+	indexes []*index
 }
 
 // NewHeap returns an empty heap whose visibility is judged by mgr.
@@ -91,8 +96,17 @@ func (h *Heap) Insert(tx TxID, vals []types.Value) *Version {
 
 	v := &Version{ID: h.nextRow, XMin: tx, Vals: vals}
 	h.nextRow++
-	h.versions = append(h.versions, v)
+	h.link(v)
 	return v
+}
+
+// link appends a version and files it in every index. The caller holds the
+// write lock.
+func (h *Heap) link(v *Version) {
+	h.versions = append(h.versions, v)
+	for _, ix := range h.indexes {
+		ix.add(v)
+	}
 }
 
 // Load places a row that was read back from the log, with the id it had when it
@@ -107,7 +121,7 @@ func (h *Heap) Load(tx TxID, id RowID, vals []types.Value) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.versions = append(h.versions, &Version{ID: id, XMin: tx, Vals: vals})
+	h.link(&Version{ID: id, XMin: tx, Vals: vals})
 	if id >= h.nextRow {
 		h.nextRow = id + 1
 	}
@@ -182,6 +196,13 @@ func (h *Heap) Vacuum(horizon TxID) int {
 		h.versions[i] = nil
 	}
 	h.versions = kept
+	if removed > 0 {
+		// A discarded version must leave the indexes too, or a lookup would go
+		// on finding a version the heap no longer holds.
+		for _, ix := range h.indexes {
+			ix.rebuild(h.versions)
+		}
+	}
 	return removed
 }
 

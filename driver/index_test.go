@@ -10,9 +10,9 @@ func TestCreateIndex(t *testing.T) {
 	db := open(t)
 	mustExecAll(t, db, `CREATE TABLE t (a INT, b INT, s TEXT)`)
 
-	// A plain index changes nothing a query can observe -- there is no index
-	// selection in the planner -- so the assertion is that it is accepted and
-	// that queries keep working, not that anything got faster.
+	// A plain index changes nothing a query can observe, only how the rows are
+	// found, so the assertion is that it is accepted and that queries keep
+	// working. That the answers match a scan is TestIndexedQueriesAgreeWithScans.
 	mustExecAll(t, db,
 		`CREATE INDEX i_a ON t (a)`,
 		`CREATE INDEX i_ab ON t (a, b)`,

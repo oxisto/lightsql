@@ -46,6 +46,17 @@ func build(ctx context.Context, n plan.Node, ev env, args []types.Value) (Operat
 	case *plan.Scan:
 		return &scanOp{rows: n.Table.Rows(ev.tx)}, nil
 
+	case *plan.IndexScan:
+		versions, err := candidates(ctx, n.Table, &n.Lookup, ev, args)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([][]types.Value, len(versions))
+		for i, v := range versions {
+			rows[i] = n.Table.Values(v)
+		}
+		return &scanOp{rows: rows}, nil
+
 	case *plan.SystemScan:
 		// The rows are computed now, at the start of the scan, rather than per
 		// row. That gives the view the same stability an ordinary scan gets
@@ -235,6 +246,36 @@ func rowCount(ctx context.Context, e plan.Expr, ev env, args []types.Value, def 
 		return n, nil
 	}
 	return 0, pgerr.New(pgerr.InvalidTextForType, "LIMIT must not be negative")
+}
+
+// candidates returns the row versions a statement has to consider: those an
+// index finds for the lookup, or every visible one when there is no lookup or
+// the index it was planned around is gone.
+//
+// Either way the caller applies its whole predicate to what comes back. The
+// index narrows the candidates and never decides the answer, which is what
+// makes falling back to a scan correct rather than merely tolerable.
+//
+// The keys are evaluated here, once, with no row: the optimizer only builds a
+// lookup from expressions that do not read the row being scanned.
+func candidates(ctx context.Context, t *catalog.Table, lookup *plan.Lookup, ev env, args []types.Value) ([]*storage.Version, error) {
+	if lookup == nil {
+		return t.Scan(ev.tx), nil
+	}
+	key := make([]types.Value, len(lookup.Keys))
+	for i, e := range lookup.Keys {
+		eval, err := compile(e, ev)
+		if err != nil {
+			return nil, err
+		}
+		if key[i], err = eval(ctx, args, nil); err != nil {
+			return nil, err
+		}
+	}
+	if versions, ok := t.Lookup(ev.tx, lookup.Columns, key); ok {
+		return versions, nil
+	}
+	return t.Scan(ev.tx), nil
 }
 
 // scanOp reads a table's rows.
@@ -617,7 +658,11 @@ func ExecUpdate(ctx context.Context, tx *storage.Tx, up *plan.Update, args []typ
 
 	var res Result
 	wrote := touched{}
-	for _, v := range up.Table.Scan(ev.tx) {
+	versions, err := candidates(ctx, up.Table, up.Lookup, ev, args)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, v := range versions {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
@@ -696,7 +741,11 @@ func ExecDelete(ctx context.Context, tx *storage.Tx, del *plan.Delete, args []ty
 
 	var res Result
 	wrote := touched{}
-	for _, v := range del.Table.Scan(ev.tx) {
+	versions, err := candidates(ctx, del.Table, del.Lookup, ev, args)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, v := range versions {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
