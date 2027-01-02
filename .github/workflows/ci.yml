@@ -102,7 +102,7 @@ jobs:
       # no caller uses, and error handling that quietly loses information.
       # The linter set lives in .golangci.yml.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: v2.12.2
 
